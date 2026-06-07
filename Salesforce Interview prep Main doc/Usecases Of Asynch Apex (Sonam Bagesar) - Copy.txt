@@ -1,0 +1,535 @@
+                              future(callout=true) method:
+Scenario 1:
+
+In my project we integrated with an 
+external System. 
+Once a policy was approved in Salesforce, we had to send its data 
+(like policy number, premium, and customer info)via email notification to the customer
+ (via a REST API).In synchronous process we cannot perform Callout after DML.
+  So we have To make the process asynchronous and 
+avoid delaying the approval action, I implemented this using a @future(callout=true) method.
+ 
+The trigger calls the future method after approval, 
+This future method made an HTTP POST request with the policy data serialized as JSON.
+which retrieves the policy and customer details and sends a confirmation email.
+ This asynchronous pattern helped improve system performance and ensured
+ the transaction wasn't blocked by email delays."
+ I added the endpoint to Remote Site Settings to authorize the callout.
+ 
+
+ 1. Apex Trigger: PolicyTrigger.trigger
+apex
+trigger PolicyTrigger on Policy__c (after update) {
+    for (Policy__c policy : Trigger.new) {
+        Policy__c oldPolicy = Trigger.oldMap.get(policy.Id);
+        if (policy.Status__c == 'Approved' && oldPolicy.Status__c != 'Approved') {
+            FutureCalloutService.sendPolicyToUnderwriter(policy.Id);
+        }
+    }
+}
+
+ 2. Future Method with Callout: FutureCalloutService.cls
+apex
+
+public class FutureCalloutService {
+
+    @future(callout=true)
+    public static void sendPolicyToUnderwriter(Id policyId) {
+        // Query policy data
+        Policy__c policy = [
+            SELECT Id, Policy_Number__c, Premium__c, Effective_Date__c,
+                   Customer__r.Name, Customer__r.Email
+            FROM Policy__c
+            WHERE Id = :policyId
+        ];
+
+        // Build request body as JSON
+        Map<String, Object> requestBody = new Map<String, Object>{
+            'policyNumber'    => policy.Policy_Number__c,
+            'premium'         => policy.Premium__c,
+            'effectiveDate'   => String.valueOf(policy.Effective_Date__c),
+            'customerName'    => policy.Customer__r.Name,
+            'customerEmail'   => policy.Customer__r.Email
+        };
+
+        HttpRequest req = new HttpRequest();
+        req.setEndpoint('https://api.underwriter-system.com/policies'); // Sample endpoint
+        req.setMethod('POST');
+        req.setHeader('Content-Type', 'application/json');
+        req.setBody(JSON.serialize(requestBody));
+
+        Http http = new Http();
+
+        try {
+            HttpResponse res = http.send(req);
+            System.debug('Callout response: ' + res.getBody());
+        } catch (Exception e) {
+            System.debug('Callout failed: ' + e.getMessage());
+        }
+    }
+}
+--------------------------------------------------------------------------------------------
+Scenario 2:
+
+whenever we are performing DML operations on the Setup and Non-Setup objects in a single transaction 
+due to which sharing is getting recalculated and then we face mixed DML error.
+
+To avoid this error we need to convert this process from synchronous to asynchronous. 
+         The possible way is to make it a Future Method. 
+        It will separate the transaction which help us to avoid this error.So we will
+Move setup object DML into a future method so it runs in a separate transaction and prevent mixed DML error.
+
+
+apex:
+public class MixedDMLHandler {
+    public static void handleDML() {
+        Account acc = new Account(Name = 'Test');
+        insert acc;
+
+        // Setup DML is separated
+        CreateUserAliasUpdate.updateUserAlias();
+    }
+}
+
+apex:
+public class CreateUserAliasUpdate {
+    @future
+    public static void updateUserAlias() {
+        User u = [SELECT Id FROM User WHERE Username = 'user@example.com'];
+        u.Alias = 'future';
+        update u;
+    }
+}
+================================================================================================================
+                                        Batch Apex:
+
+Scenario:In my project we have requirement to move all inactive Account records which are 
+      older than 3 years to a custom archive object for reporting purposes and delete old records.
+I’d use Batch Apex because it handles large volumes of (Batch Apex is ideal) 
+records in chunks and avoids hitting governor limits.to archive Accounts inactive for 3+ years. 
+In the start() method, I’d query those Accounts, in execute()
+ I’d copy them to an archive object and delete the originals, 
+and in finish() I’d send an email notification. 
+
+    global Database.QueryLocator start(Database.BatchableContext bc) {
+        Date threeYearsAgo = Date.today().addYears(-3); 
+        return Database.getQueryLocator([
+            SELECT Id, Subject, Description, Status, Priority
+            FROM Case
+            WHERE CreatedDate < :threeYearsAgo
+        ]);
+    }
+
+    global void execute(Database.BatchableContext bc, List<Case> scope) {
+        List<Case_Archive__c> archives = new List<Case_Archive__c>();
+
+        for (Case c : scope) {
+            archives.add(new Case_Archive__c(
+                Original_Case_Id__c = c.Id,
+                Subject__c = c.Subject,
+                Description__c = c.Description,
+                Status__c = c.Status,
+                Priority__c = c.Priority
+            ));
+        }
+
+        // Insert archive records
+        insert archives;
+
+        // Delete old cases
+        delete scope;
+    }
+
+    global void finish(Database.BatchableContext bc) {
+        Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+        mail.setToAddresses(new String[] {'admin@company.com'});
+        mail.setSubject('Case Archival Batch Completed');
+        mail.setPlainTextBody('The archival process has been completed successfully.');
+        Messaging.sendEmail(new Messaging.SingleEmailMessage[] { mail });
+    }
+}
+--------------------------------------------------------------------------------------------------
+
+QueryLocator:
+ I use QueryLocator when I want to fetch records
+ using a simple SOQL query, like all active Accounts or all Contacts.
+
+
+---------------------------------------------------------------------------------------------------------------------
+Database.Stateful:
+Database.Stateful is used when we need to preserve data 
+between multiple chunks of a batch job. In my real estate project, 
+I had to count how many properties were available. 
+So, I used Database.Stateful to maintain a count across batches,
+ because each execute() runs in a separate transaction and 
+variables reset unless we mark the class as stateful
+
+global class PropertyStatusCounterBatch implements Database.Batchable<SObject>, Database.Stateful {
+    global Integer availableCount = 0;
+
+    global Database.QueryLocator start(Database.BatchableContext bc) {
+        return Database.getQueryLocator('SELECT Id, Status__c FROM Property__c');
+    }
+
+    global void execute(Database.BatchableContext bc, List<Property__c> scope) {
+        for (Property__c p : scope) {
+            if (p.Status__c == 'Available') {
+                availableCount++;
+            }
+        }
+    }
+
+    global void finish(Database.BatchableContext bc) {
+        System.debug('Total Available Properties: ' + availableCount);
+    }
+}
+------------------------------------------------------------------------
+Iterable :When we have list<record> and we want to perform logic 
+on that record then we use Iterable.
+
+For Example .,I want to Process Accounts whose Name starts with "Test" 
+and update their Description.
+This filtering logic is done in Apex,
+ not SOQL — so we use Iterable.
+
+
+Batch Class using Iterable
+apex
+global class AccountIterableBatch implements Database.Batchable<SObject> {
+
+    // Step 1: start method – build custom list of records
+    global Iterable<SObject> start(Database.BatchableContext BC) {
+        List<Account> selectedAccounts = new List<Account>();
+
+        // Fetch all Accounts (or use WHERE clause to limit)
+        List<Account> allAccounts = [SELECT Id, Name, Description FROM Account];
+
+        for (Account acc : allAccounts) {
+            // Custom logic: only add accounts whose name starts with "Test"
+            if (acc.Name != null && acc.Name.startsWith('Test')) {
+                selectedAccounts.add(acc);
+            }
+        }
+
+        // Return filtered list as Iterable
+        return selectedAccounts;
+    }
+
+    // Step 2: execute method – process the records in chunks (scope)
+    global void execute(Database.BatchableContext BC, List<SObject> scope) {
+        List<Account> accountsToUpdate = new List<Account>();
+
+        for (SObject sObj : scope) {
+            Account acc = (Account)sObj;
+            acc.Description = 'Processed by Iterable Batch';
+            accountsToUpdate.add(acc);
+        }
+
+        if (!accountsToUpdate.isEmpty()) {
+            update accountsToUpdate;
+        }
+    }
+
+    // Step 3: finish method – final logic after batch ends
+    global void finish(Database.BatchableContext BC) {
+        System.debug('Iterable Batch Completed!');
+    }
+--------------------------------------------------------------------------------------------
+
+Database.RaisesPlatformEvent: is an Apex interface you add to a Batch  class when 
+you want Salesforce to automatically fire a Platform Event when the job finishes or fails. 
+This is useful for monitoring, logging, and integrating with other systems without 
+writing extra event-publishing code.
+ implementing Database.RaisesPlatformEvents ensures that a BatchApexErrorEvent 
+is automatically generated, containing details 
+about the error, such as the exception type, message, stack trace, and
+ information about the records being processed at the time of the failure.
+
+
+public class MyBatchClass implements Database.Batchable<sObject>, Database.RaisesPlatformEvents {
+    
+    public Database.QueryLocator start(Database.BatchableContext bc) {
+        return Database.getQueryLocator('SELECT Id, Name FROM Account');
+    }
+    
+    public void execute(Database.BatchableContext bc, List<Account> scope) {
+        // Process records
+        for (Account acc : scope) {
+            // Publish a platform event
+            MyPlatformEvent__e event = new MyPlatformEvent__e(
+                Message__c = 'Processed account: ' + acc.Name
+            );
+            Database.SaveResult sr = EventBus.publish(event);
+        }
+    }
+    
+    public void finish(Database.BatchableContext bc) {
+        System.debug('Batch completed');
+    }
+}
+----------------------------------------------------------------------------------------------------
+Database.AllowsCallouts:
+Scenario:
+In one of my recent projects, I had a requirement to integrate Salesforce with
+ an external system that needed real-time or nightly sync of Account records. 
+Since the number of records was large, I used a Batch Apex class with callouts
+ to process and sync the data in chunks.”
+
+global class AccountSyncBatch implements Database.Batchable<SObject>, Database.AllowsCallouts {
+
+    global Database.QueryLocator start(Database.BatchableContext bc) {
+        return Database.getQueryLocator([
+            SELECT Id, Name, Phone, Industry 
+            FROM Account 
+            WHERE Status__c = 'Active' AND Synced__c = false
+        ]);
+    }
+
+    global void execute(Database.BatchableContext bc, List<Account> scope) {
+        List<Account> accountsToUpdate = new List<Account>();
+
+        for (Account acc : scope) {
+            try {
+                Http http = new Http();
+                HttpRequest req = new HttpRequest();
+                req.setEndpoint('https://example-external-crm.com/api/accounts'); // mock endpoint
+                req.setMethod('POST');
+                req.setHeader('Content-Type', 'application/json');
+
+                Map<String, Object> bodyMap = new Map<String, Object>{
+                    'id' => acc.Id,
+                    'name' => acc.Name,
+                    'phone' => acc.Phone,
+                    'industry' => acc.Industry
+                };
+
+                req.setBody(JSON.serialize(bodyMap));
+                HttpResponse res = http.send(req);
+
+                if (res.getStatusCode() == 200 || res.getStatusCode() == 201) {
+                    acc.Synced__c = true;
+                    accountsToUpdate.add(acc);
+                } else {
+                    System.debug('Failed to sync account: ' + acc.Id + ', Response: ' + res.getBody());
+                }
+
+            } catch (Exception e) {
+                System.debug('Exception for Account ' + acc.Id + ': ' + e.getMessage());
+            }
+        }
+
+        if (!accountsToUpdate.isEmpty()) {
+            update accountsToUpdate;
+        }
+    }
+
+    global void finish(Database.BatchableContext bc) {
+        System.debug('Account Sync Batch Completed Successfully.');
+    }
+}
+
+Execute Using Anonymous Apex
+Run this in Developer Console → Execute Anonymous Window:
+
+apex
+Database.executeBatch(new AccountSyncBatch(), 10); // Batch size 10
+ Schedule This Batch (Daily)
+
+Scheduler Class:
+apex
+
+global class AccountSyncScheduler implements Schedulable {
+    global void execute(SchedulableContext sc) {
+        Database.executeBatch(new AccountSyncBatch(), 10);
+    }
+}
+
+=========================================================================================================
+                                                Queueable Apex:
+Scenario:
+In my project with an Insurance company, we had a requirement around claim submission. 
+Whenever a customer submitted a New Insurance Claim, multiple backend processes had to run:
+
+*Validate claim details
+
+*Send the claim data to an external third-party Claim Management System (via API callout)
+
+*Update the claim status back in Salesforce asynchronously           
+
+Problem:
+If we tried to do this synchronously in a trigger or process, the customer would have to wait for validations and
+ API calls to complete. This would make the UI slow and could cause governor limit issues,
+ especially if many claims were submitted at once.
+
+Explanation:
+To solve this, we used Queueable Apex, because:
+It supports asynchronous execution, so the UI remains responsive.
+It allows callouts to external systems (Database.AllowsCallouts).
+We can pass complex data (like Claim Id or wrapper objects).
+We can also chain jobs, if needed (for example: validate claim first, then call external system, then update status).
+
+Flow:
+When a Claim is created, a trigger enqueues the ClaimProcessingQueueable job.
+In the Queueable class:
+First, we fetch and validate claim details (like amount, policy validity, etc.).
+Next, we make an API callout to the external Claim Management system.
+Finally, we update the claim status in Salesforce (e.g., “Submitted to External System” or “Failed”).
+Since everything runs asynchronously, the user doesn’t have to wait, and Salesforce processes remain within limits.
+
+Add Benefits
+
+This design gave us:
+Better performance → no delay in customer-facing UI.
+More scalability → each claim runs in a separate transaction.
+Reliable integration → external API handling done properly with retries if needed.
+
+User submits a Claim → Trigger runs → Job is queued.
+Queueable Apex picks up the Claim, makes the API callout, and updates status asynchronously.
+The user doesn’t wait for API processing → better performance.
+
+Queueable Apex Class:
+public class ClaimProcessingQueueable implements Queueable, Database.AllowsCallouts {
+
+    private Id claimId;
+
+    // Constructor to pass Claim Id
+    public ClaimProcessingQueueable(Id claimId) {
+        this.claimId = claimId;
+    }
+
+    public void execute(QueueableContext context) {
+        try {
+            // 1. Fetch Claim record
+            Claim__c claim = [SELECT Id, Policy__c, Claim_Amount__c, Status__c 
+                              FROM Claim__c 
+                              WHERE Id = :claimId 
+                              LIMIT 1];
+
+            // 2. Validate Claim details (simple example)
+            if(claim.Claim_Amount__c <= 0){
+                claim.Status__c = 'Invalid Claim Amount';
+                update claim;
+                return; // stop processing if invalid
+            }
+
+            // 3. Make API Callout to external system
+            HttpRequest req = new HttpRequest();
+            req.setEndpoint('callout:Claim_Management_API/submitClaim'); 
+            req.setMethod('POST');
+            req.setHeader('Content-Type', 'application/json');
+
+            // Serialize claim data
+            Map<String, Object> requestBody = new Map<String, Object>();
+            requestBody.put('ClaimId', claim.Id);
+            requestBody.put('PolicyId', claim.Policy__c);
+            requestBody.put('Amount', claim.Claim_Amount__c);
+
+            req.setBody(JSON.serialize(requestBody));
+
+            Http http = new Http();
+            HttpResponse res = http.send(req);
+
+            // 4. Update Claim status based on response
+            if(res.getStatusCode() == 200) {
+                claim.Status__c = 'Submitted to External System';
+            } else {
+                claim.Status__c = 'Submission Failed';
+            }
+
+            update claim;
+
+        } catch(Exception ex) {
+            System.debug('Error in ClaimProcessingQueueable: ' + ex.getMessage());
+            // Optional: log error in custom object for tracking
+        }
+    }
+}
+
+Trigger on Claim:
+trigger ClaimTrigger on Claim__c (after insert) {
+    for(Claim__c cl : Trigger.New) {
+        System.enqueueJob(new ClaimProcessingQueueable(cl.Id));
+    }
+}
+
+What is a Finalizer in Apex?
+The Finalizer is a feature in Apex that allows you to write post-processing 
+logic that runs after a Queueable job finishes — whether it completes successfully or fails.
+
+It helps to:
+Log success or error status
+Send notifications if jobs fail
+Chain additional jobs (even after failure)
+Do cleanup operations
+
+
+ Example:
+Let’s say you enqueue a Queueable job to update property status,
+ and want to log success/failure using a Finalizer.
+
+ Queueable Job:
+apex
+
+public class UpdatePropertyStatusJob implements Queueable {
+    public void execute(QueueableContext context) {
+        List<Property__c> properties = [SELECT Id, Status__c FROM Property__c WHERE Status__c = 'Pending'];
+        for (Property__c p : properties) {
+            p.Status__c = 'Available';
+        }
+        update properties;
+
+        System.attachFinalizer(new PropertyStatusFinalizer());
+    }
+}
+ Finalizer:
+apex
+
+public class PropertyStatusFinalizer implements Finalizer {
+    public void execute(FinalizerContext context) {
+        if (context.isSuccess()) {
+            System.debug('Property status update completed successfully.');
+        } else {
+            System.debug('Failed to update property status: ' + context.getException().getMessage());
+        }
+    }
+}
+=====================================================================================================================
+                                                Schedule Apex:
+
+In one of my projects, we had a requirement to monitor Accounts that were not active.
+If an Account had no updates for more than 1 year, it needed to be marked as “Inactive Customer.
+
+I implemented this using Schedule Apex. A job runs every night at 2 AM, queries Accounts with no updates for a year, 
+and updates their status field.
+We scheduled it programmatically using a CRON expression with System.schedule.
+
+
+Scheduled Class:
+global class InactiveAccountScheduler implements Schedulable {
+    
+    global void execute(SchedulableContext sc) {
+        Date oneYearAgo = Date.today().addYears(-1);
+
+        // Find accounts not updated for 1 year
+        List<Account> accList = [SELECT Id, Name, Status__c, LastModifiedDate
+                                 FROM Account
+                                 WHERE LastModifiedDate <= :oneYearAgo
+                                 AND Status__c != 'Inactive Customer'];
+
+        for(Account acc : accList) {
+            acc.Status__c = 'Inactive Customer';
+        }
+
+        if(!accList.isEmpty()) {
+            update accList;
+        }
+    }
+}
+
+Programmatically Schedule the Job:
+
+Run once in Execute Anonymous:
+// Run every day at 2 AM
+String cronExp = '0 0 2 * * ?';
+System.schedule('Daily Inactive Account Job', cronExp, new InactiveAccountScheduler());
+==========================================================================================================================

@@ -1,0 +1,356 @@
+Asynchronous Apex (Examples)
+
+1. @future: Future is used for asynchronous processing of records when we want to perform the actions and forget about them(Fire and Forget)
+They cannot reurn a value and thus return type is void. Cannot take non-primitives as parameters.
+Parameters should be primitve only as if we try to pass non-primitives and if the data gets updated during this transaction
+(as it it a async process the job takes time to complete there is a chance that the data gets updated before the job is completed)
+and in such case we won't get the latest data. So in such case we pass id as a parameter and then perform SOQL inside our method.
+One more workaround is aerializing objects and passing it as a string in the future method as a parameter and them deserializing
+it inside the future method.
+Future methods are used for simple asynchronous processes like updating related records, sending emails or makin callouts.
+These jobs are not trackable (fire & forget)
+The return type of this method will always be void and the method should always be public/global and static.
+Also used to handle or avoid mixed DML errors.
+
+
+
+
+Example: 
+A trigger is written where whenever a new lead is created, the lead data is sent to an external system(http callout)
+
+Trigger: After Insert on Lead object
+ Handler for trigger:
+ 
+ public class handleLeadTrigger{
+ 
+ public static void handleLead(list<lead> newList){
+	for(lead le: newList){
+	if(le.Email != null){
+		futureExample.sendLeadData(le.Id);
+	}
+	}
+ }
+ }
+
+Future method for callout.
+
+public class futureExample{
+
+@future(callout=true)
+public static void sendLeadData(id leadId){
+	lead l = [SELECT id, Name, Email, Company FROM lead WHERE ID =: leadId LIMIT 1];
+	
+	HttpRequest request = new HttpRequest();
+	request.setEndpoint('https://endpoint-ofexternal.com/recData/leads');
+	request.setMethod('POST');
+	request.setHeader('Content-Type','application/json');
+	
+	map<string,string> lMap = new map<string,string>();
+	lmap.put('Name': l.Name);
+	lMap.put('Email': l.Email);
+	lMap.put('Company': l.Company);
+	string reqBody = JSON.serialize(lMap);
+	
+	request.setBody(reqBody);
+	
+	Htttp http = new Http();
+	Httpresponse response = http.send(request);
+	system.debug(response.getBody());
+}
+
+}
+
+-----------------------------------------------------------------------------------------------------------
+
+
+2. Queueable:
+Queueable is used for complex asynchronous operations in the background but is more flexible 
+and powerful than @future and is preferred more.
+Can take non-primitives and primitives as parameters like sObjects from constructor, can be monitored and chained.
+The depth of chaining can be upto 5 levels and upto 50 jobs can be chained in a single transaction and 200*user loicense or 250000 
+in 24 hours.
+Uses OOPs conepts of interface (as the class implements an interface which has a already defined metnod i.e execute)
+Thus the execute ,method in queueable is an abstract method.
+To make callouts from a queueable we need to write database.allowCallouts.
+Finalizer:
+They can be attached with a Finalizer which is used to add to attch post commit logic to async operation particulartly queueable.
+They run regarless of whether job fails or succeeds
+if fue to some unexpected error the job fails, finalizer can start those failed jobs
+We can perform DML or callouts in finalizer as queueable and finalizer both run in different transaction.
+system.attachFinalizer() method is used in queueable after execute method to attach a finalizer.
+A finalizer is a class which implements system.finalizer
+
+
+
+Example:
+
+A trigger is written on Opportunity to mark it as 'Closed Won', then update the related task's status = Completed
+Also make a callout to external system to generate an invoice. 
+
+
+Here Queueable is used
+public class queueableClass implements queueable, Database.AllowCallouts{
+	public Id oppId;
+	
+	public queueableClass(Id oppId){
+		this.oppId = oppId;
+	}
+	
+	public void execute(){
+		list<Task> relatedTask = [SELECT Id, Status, WhatId, FROM Task WHERE WhatId =: oppId];
+		
+		for(Task tk: relatedTask){
+			tk.status = 'Completed';
+		}
+		
+		if(!relatedTask.isEmpty()){
+			update relatedTask;
+		}
+		
+		
+		Opportunity opp = [SELECT Id, Name, Amount FROM Opportunity WHERE Id = :oppId LIMIT 1];
+            
+        HttpRequest Request = new HttpRequest();
+		Request.setEndpoint('https://anywhere.com/file/inv');
+		Request.setMethod('POST');
+		Request.setHeader('Content-type','application/json');
+		
+		map<string,object> bundle = new map<string,object>();
+		bundle.put('OpportunityId', opp.Id);
+		bundle.put('Name',opp.Name);
+		bundle.put('Amount',opp.Amount);
+		
+		request.setBody(JSON.serialize(bundle));
+		
+		Http http = new Http();
+		httpResponse response= http.send(Request);
+		system.debug(response.getBody());
+	}
+
+}
+				
+----------------------------------------------------------------------------------
+3. Batch Apex: (Used to process records upto 50 million in chunks.)
+Batch apex, as name suggests, is used to process millions of records by dividing them into smaller batches called chunks.
+It mainly contains 3 methods, ie, start, execute, finish (all abstract)
+
+The start method (execute once per job) is used to create or fetch the data which needs processing or on which logic is going to be applied.
+There are 2 ways to get the data. using datatbase.getQueryLocator (upto 50 million records)
+and using iterable<sObject> (upto 50 thousand records)
+which will also be the rturn type of the start method.
+
+The execute method is used to apply logic on the fetched data (scope) according to our needs .
+This is where the main processing of records occur.
+
+The finish method is used to attach post commt logic or to chain another batch apex/ queueable/ schedulable.
+Chaining can be done using database.executeBatch(instance, chunk size);
+
+More interfaces:
+
+It also has database.stateful:
+used to maintain state or value of a variable in every batch that is being processes which means when a single chunk processes
+and it moves to next chunk, the value of the variable arries on from this chunk to nex chunk.
+
+database.allowCallouts: is used to make callouts
+database.raisePlatformEvent: is used to make calls to platform event whenever there is an error or problem of some kind.
+using eventBus.publish()
+
+maximum chunk size allowed id 2000 , minimum is 1 and default is 200
+5 level chaining and at a time 100 can be in queue 
+in 24 hours 250000 or 200*user license
+
+Example:(Normal (database.queryLocator))
+Scenario: update all contacts whose Email ends with '@oldEmail.com' to mark a field old_email__c = true.
+
+
+
+public class batchExample implements Database.Batchable<sObject>{
+	
+	public database.queryLocator start(database.batchableContext bc){
+	return database.getQueryLocator('SELECT id, Email, old_email__c FROM Contact WHERE Email LIKE \%@oldEmail.com\');} 
+	// in above query \ is used to contain the text @oldEmail.com.
+
+	public void execute(database.batchableContext bc, list<Contact>scope){
+		for(contact con: scope){
+			c.old_email__c = true;
+			
+		}
+		
+		update scope;
+	}
+	
+	public void finish(database.batchableContext bc){
+		Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+        mail.setToAddresses(new String[] { admin@email.com });       // Contact's Email 
+        mail.setSubject('Batch Job Completed');
+        mail.setPlainTextBody(' Contacts Processed ' );
+
+        Messaging.sendEmail(new Messaging.SingleEmailMessage[] { mail });
+
+        System.debug('Email sent');
+	}
+}	
+
+
+------------------------------------------------------------------------------------
+4. Stateful.
+Scenario: Count the number of records processed.
+
+public class statefulBatch implements database.batchable<sObject>, database.Stateful{
+	
+	public integer failedRec = 0;
+	
+	public database.queryLocator start(database.batchableContext bc){
+		return database.getQueryLocator('SELECT Id,Email,Status__c FROM Contact WHERE status__c != \'Verified\'');
+	}
+	
+	public void execute(Database.BatchableContext bc, list<Contact> Scope){
+		 List<Contact> updateCon = new List<Contact>();
+		for(Contact con: Scope){				
+            if (String.isBlank(con.Email) || !con.Email.contains('@')) {
+                failedRec++;
+            } else {
+                con.Status__c = 'Verified';
+                updateCon.add(con);
+            }
+		}
+		if(!updateCon.isEmpty()){
+			update updateCon;
+	}
+	
+	public void finish(database.BatchableContext bc){
+		system.debug('failed records:' + failedRec);
+	}
+	
+}
+------------------------------------------------------------------------------------------------------
+5. RaisePlatformEvent
+Scenario: A company has thousands of Case records, runs nightly batch to update old cases to 'closed'.
+For each case closed we need to raise a platform event to notify another system.
+
+A plotform event is created With labels: Case Id, Subject, Status, Closed date
+							Api Names: CaseId__c, Subject__c, Status__c, ClosedDate__c
+
+
+
+public class caseCloser implements database.batchable<sObject>{
+
+	public database.queryLocator start(database.batchableContext bc){
+		return database.getQueryLocator([SELECT Id, Subject, Status, ClosedDate FROM Case WHERE Status = 'Closed' AND closedDate = LAST_N_DAYS:1]);
+	}
+	
+	public void execute(database.batchableContext bc, list<case> scope){
+		list<closed_case__c> eventCase = new list<closed_case__e>();
+		
+		for(case cs: Scope){ 
+		
+			closed_case__c et = new closed_case__c();
+			et.CaseId__c = cs.id;
+			et.Subject__c = cs.Subject;
+			et.status__c = cs.status;
+			et.ClosedDate__c = cs.closedDate;
+			eventCase.add(cs);
+		}
+		
+		if(!eventCase.isEmpty()){
+			EventBus.publish(eventCase);
+		}
+	}
+	
+	
+	public void finish(database.batchableContext bc){
+		system.debug('Cases closed');
+	}
+
+}
+
+---------------------------------------------------------------------------------------------------
+
+6. Iterable sObject: Used when we already have a list of sObject so we don't need to query again inside start method.
+We have fine control over records processed here.
+Scenario: Send Email to leads that haven't been contacted in last 30 days.
+	Therefore: Status!= 'Closed';
+				Last_Contacted_Date__c <= Today-30
+	
+	public class leadFetcherClass{
+	Public static list<Lead> getLeads(){
+	list<lead> leadList = [SELECT id, Name, Email, Last_Contacted_Date__c
+							FROM Lead WHERE Ready_to_Iterate = True]
+	return leadList;
+	}
+	}
+	
+	Batch logic: 
+	
+	public class iterableExample implements Database.Batchable<sObject>{
+		
+		public Iterable<sObject> start(database.batchableContext bc){
+			return leadFetcherClass.getLeads();
+		}
+		
+		// Email logic must be written inside the finish method
+		public void execute(database.batchableContext bc, list<sObject> scope){
+			List<Messaging.SingleEmailMessage> emails = new List<Messaging.SingleEmailMessage>();
+			
+			for (SObject sObj : scope) {
+            Lead l = (Lead) sObj;
+
+            Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+            mail.setToAddresses(new String[] { l.Email });
+            mail.setSubject('Reply as soon as possible');
+            mail.setPlainTextBody('Hi ' + l.Name + ' We are ready to help you.');
+            emails.add(mail);
+        }
+
+        if (!emails.isEmpty()) {
+            Messaging.sendEmail(emails);
+        }
+		}
+		
+		public void finish(database.batchableContext bc){
+			system.debug('Batch Finished');
+		}
+	
+	}
+	
+
+---------------------------------------------------------------------------------------------------
+7. Schedulable:
+This kind of asynchronous process is used when we want to perform some logic at fixed interval of times.
+This also allows chaining and the job is also traceable. (100 in queue and 250000 or 200* license in 24 hours).
+Contains only the start method.
+Database.allowCallouts used to make callouts.
+system.schedule() is used to execute this job where we need to mention the cron expression to specify time interval.
+
+
+
+Scenario: 	Automatically close all cases if they have status = 'Pending' for the last 7 days.
+
+
+public class schedulableExample implements Schedulable{
+
+	public void execute(schedulableContext st){
+		Date dt = Date.Today();
+		Date lDate = dt.addDays(-7); // this means 7 days before today(ago);
+
+
+	list<Case> toCloseCase = [SELECT id, Status, lastModifiedDate FROM Case
+							   WHERE Status = 'Pending Customer'
+							   AND lastModifiedDate <= ldate];
+	
+	
+	for(Case cs: toCloseCase){
+		cs.Status = 'Closed';
+	}
+	
+	if(!toCloseCase.isEmpty()){
+		update toCloseCase;
+	}
+	} 
+}
+
+To schedule:
+String cronExp = '0 0 2 * * ?'; // Every day at 2 AM(CRON expression can be taken from Google or Somewhere)
+schedulableExample eJob = new schedulableExample();
+System.schedule('Auto close Pending Cases', cronExp, eJob);
+--------------------------------------------------------------------------------------------------

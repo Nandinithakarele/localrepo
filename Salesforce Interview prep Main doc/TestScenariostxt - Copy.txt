@@ -1,0 +1,321 @@
+Scenario:
+//Update all Contact records whose Email is blank — set it to "unknown@example.com" only if the related Account.Industry is "Technology".
+[Assert Statement]
+public class SimpleContactEmailUpdater implements Database.Batchable<SObject> {
+
+    public Database.QueryLocator start(Database.BatchableContext bc) {
+        return Database.getQueryLocator([
+            SELECT Id, Email, Account.Industry FROM Contact 
+            WHERE Email = null AND AccountId != null
+        ]);
+    }
+
+    public void execute(Database.BatchableContext bc, List<SObject> scope) {
+        List<Contact> toUpdate = new List<Contact>();
+
+        for (SObject s : scope) {
+             Contact c = (Contact)s;
+            if (c.Account != null && c.Account.Industry == 'Technology') {
+                c.Email = 'unknown@example.com';
+                toUpdate.add(c);
+            }
+        }
+
+        if (!toUpdate.isEmpty()) {
+            update toUpdate;
+        }
+    }
+
+    public void finish(Database.BatchableContext bc) {
+        System.debug('Batch completed: Contact emails updated.');
+    }
+}
+
+TestClass:
+@isTest
+public class SimpleContactEmailUpdaterTest {
+
+    @isTest
+    static void testBatch() {
+        Account techAcc = new Account(Name = 'Tech Corp', Industry = 'Technology');
+        insert techAcc;
+
+        Contact c = new Contact(FirstName = 'John', LastName = 'Doe', AccountId = techAcc.Id);
+        insert c;
+
+        Test.startTest();
+        Database.executeBatch(new SimpleContactEmailUpdater(), 1);
+        Test.stopTest();
+
+        c = [SELECT Email FROM Contact WHERE Id = :c.Id];
+        System.assertEquals('unknown@example.com', c.Email);
+    }
+
+}
+
+--------------
+//Trigger:If phone No of Account and Contact is same then there is a checkbox on contact that should be check
+[Positive And Negative Test]
+
+trigger:public class ContactAccountPhoneT {
+           
+    public static void isValid(List<Contact> conCount){
+        Set<Id> accIds = new Set<Id>();
+        for (Contact con : conCount) {
+            if (con.AccountId != null) {
+                accIds.add(con.AccountId);
+            }
+        }
+
+        Map<Id, String> newMap = new Map<Id, String>();
+        List<Account> accList = [SELECT Id, Phone FROM Account WHERE Id IN :accIds];
+
+        for (Account acc : accList) {
+            newMap.put(acc.Id, acc.Phone);
+        }
+
+        for (Contact con : conCount) {
+            if (con.AccountId != null && con.Phone != null &&
+                newMap.containsKey(con.AccountId) && newMap.get(con.AccountId) == con.Phone) {
+                con.Is_Valid__c = true;
+            }
+        }
+    }
+}
+
+trigger ContactAccountPhoneHandleT on Contact (before insert, before update) {
+
+    if (Trigger.isBefore && (Trigger.isInsert || Trigger.isUpdate)) {
+        ContactAccountPhoneHandle.isValid(Trigger.new);
+    }
+}
+
+TestClass:
+ @isTest
+public class ContactAccountPhoneHandleT_test {
+       
+    @isTest
+    static void testPhoneMatchPositiveTest() {
+        Account acc = new Account(Name = 'Test Account', Phone = '1234567890');
+        insert acc;
+        Contact con = new Contact(LastName = 'Matching Contact', Phone = '1234567890', AccountId = acc.Id);
+        
+        Test.startTest();
+        insert con;
+        Test.stopTest();
+        Contact inserted = [SELECT Id, Is_Valid__c FROM Contact WHERE Id = :con.Id];
+        System.assertEquals(true, inserted.Is_Valid__c, 'Contact should be valid when phone matches');
+    }
+
+    @isTest
+    static void testPhoneMismatchPositive() {
+       
+        Account acc = new Account(Name = 'Test Account', Phone = '1234567890');
+        insert acc;
+        Contact con = new Contact(LastName = 'Non-matching Contact', Phone = '0987654321', AccountId = acc.Id);
+
+        Test.startTest();
+        insert con;
+        Test.stopTest();
+
+         Contact inserted = [SELECT Id, Is_Valid__c FROM Contact WHERE Id = :con.Id];
+        System.assertEquals(false, inserted.Is_Valid__c, 'Contact should NOT be valid when phone does not match');
+    }
+
+    @isTest
+    static void testNoPhoneNegativeTest() {
+       
+        Account acc = new Account(Name = 'Test Account', Phone = '1234567890');
+        insert acc;
+        Contact con = new Contact(LastName = 'NoPhone Contact', AccountId = acc.Id);
+
+        Test.startTest();
+        insert con;
+        Test.stopTest();
+
+        Contact inserted = [SELECT Id, Is_Valid__c FROM Contact WHERE Id = :con.Id];
+        System.assertEquals(false, inserted.Is_Valid__c, 'Contact with no phone should not be marked valid');
+    }
+}
+------------
+Senario: Automatically Mark Big Accounts
+Imagine your company wants to mark customers (Accounts) that earn a lot of money—more than ₹10 lakhs per year.
+So, we have a checkbox called "IsStopped" on the Account.
+
+Trigger:public class AccountProcessor {
+    public static void stopAccounts(List<Account> accounts) {
+        for (Account acc : accounts) {
+            if (acc.AnnualRevenue > 1000000) {
+                acc.IsStopped__c = true;
+            } else {
+                acc.IsStopped__c = false;
+            }
+        }
+        //update account
+    }
+}
+
+trigger AccountRevenueTrigger on Account (before insert, before update) {
+    if (Trigger.isBefore && (Trigger.isInsert || Trigger.isUpdate)) {
+        AccountProcessor.stopAccounts(Trigger.new);
+    }
+}
+
+Test Class:@isTest
+public class AccountProcessor_Test {
+    
+    @testSetup
+    static void setupData() {
+        //No need
+    }
+    
+    @isTest
+    static void testPositiveCase_ShouldSetIsStoppedTrue() {
+        Account accHighRevenue = new Account(Name = 'HighRev Inc', AnnualRevenue = 2000000);
+        
+        Test.startTest();
+        insert accHighRevenue;
+        Test.stopTest();
+        
+        Account result = [SELECT IsStopped__c FROM Account WHERE Id = :accHighRevenue.Id];
+        System.assertEquals(true, result.IsStopped__c, 'Expected IsStopped__c to be true for high revenue');
+    }
+    
+    @isTest
+    static void testNegativeCase_ShouldSetIsStoppedFalse() {
+        Account accLowRevenue = new Account(Name = 'LowRev LLC', AnnualRevenue = 50000);
+        
+        Test.startTest();
+        insert accLowRevenue; 
+        Test.stopTest();
+        
+        Account result = [SELECT IsStopped__c FROM Account WHERE Id = :accLowRevenue.Id];
+        System.assertEquals(false, result.IsStopped__c, 'Expected IsStopped__c to be false for low revenue');
+    }
+}
+ TestDataFactory:public class TestDataFactory {
+    public static Account createAccount(String name, Decimal annualRevenue) {
+        Account acc = new Account(Name = name, AnnualRevenue = annualRevenue);
+        insert acc;
+        return acc;
+    }
+}
+
+
+--------
+SeeAllData= true []
+Scenario:// We want to fetch all active users who have the "System Administrator" profile and who have logged in in the last 30 days.
+
+public class FetchActiveAdmin {
+   
+    public static List<User> getRecentActiveAdmins() {
+        Date thirtyDaysAgo = System.today().addDays(-30);
+        
+        Profile adminProfile = [
+            SELECT Id 
+            FROM Profile 
+            WHERE Name = 'System Administrator' 
+            LIMIT 1
+        ];
+        
+        return [
+            SELECT Id, Name, Email, LastLoginDate 
+            FROM User 
+            WHERE ProfileId = :adminProfile.Id 
+              AND IsActive = true 
+              AND LastLoginDate >= :thirtyDaysAgo
+        ];
+    }
+}
+
+
+Test Class:
+ @isTest(seeAllData=true)
+public class FetchActiveAdmin_Test {
+    
+    @isTest
+    static void testGetRecentActiveAdmins() {
+        List<User> recentAdmins = FetchActiveAdmin.getRecentActiveAdmins();
+        
+        System.debug('Recent Admins: ' + recentAdmins);
+        
+        // We don’t assert exact count because it depends on org data
+        System.assertNotEquals(null, recentAdmins, 'List should not be null');
+    }
+}
+
+
+---------------
+
+What is System.runAs()?
+System.runAs() is used in test methods to execute code as a specific user, which is useful for testing sharing rules, user-level permissions, and record access.
+
+Scenario: Check if the current user owns a record
+We have a method that returns true if the current user is the owner of an Account record.
+
+public class AccountOwnershipChecker {
+    public static Boolean isOwner(Id accountId) {
+        Account acc = [SELECT Id, OwnerId FROM Account WHERE Id = :accountId];
+        return acc.OwnerId == UserInfo.getUserId();
+    }
+}
+
+
+
+Test:
+@isTest
+public class AccountOwnershipChecker_Test {
+    
+    @isTest
+    static void testIsOwner() {
+        // Get profile
+        Profile p = [SELECT Id FROM Profile WHERE Name = 'Standard User' LIMIT 1];
+
+        // Create User A (will own the account)
+        User userA = new User(
+            FirstName = 'User',
+            LastName = 'A',
+            Email = 'usera@example.com',
+            Username = 'usera' + System.currentTimeMillis() + '@example.com',
+            Alias = 'usera',
+            TimeZoneSidKey = 'Asia/Kolkata',
+            LocaleSidKey = 'en_US',
+            EmailEncodingKey = 'UTF-8',
+            ProfileId = p.Id,
+            LanguageLocaleKey = 'en_US'
+        );
+        insert userA;
+
+        // Create User B (different user)
+        User userB = new User(
+            FirstName = 'User',
+            LastName = 'B',
+            Email = 'userb@example.com',
+            Username = 'userb' + System.currentTimeMillis() + '@example.com',
+            Alias = 'userb',
+            TimeZoneSidKey = 'Asia/Kolkata',
+            LocaleSidKey = 'en_US',
+            EmailEncodingKey = 'UTF-8',
+            ProfileId = p.Id,
+            LanguageLocaleKey = 'en_US'
+        );
+        insert userB;
+
+        // Create an Account as User A (the owner)
+        Account acc;
+        System.runAs(userA) {
+            acc = new Account(Name = 'Test Account');
+            insert acc;
+
+            // Check ownership – should be true
+            System.assertEquals(true, AccountOwnershipChecker.isOwner(acc.Id), 'User A should be the owner');
+        }
+
+        // Now check with User B – should return false
+        System.runAs(userB) {
+            System.assertEquals(false, AccountOwnershipChecker.isOwner(acc.Id), 'User B should not be the owner');
+        }
+    }
+}
+
+
